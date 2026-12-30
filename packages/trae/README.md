@@ -1307,3 +1307,241 @@ answered it 9074 even with the client's headers.
 
 Only `api.trae.cn`'s `/trae/api/` pages are sent this way; any other URL
 that isn't a chat request is still refused (400). Needs 0.1.4 or later.
+
+## create_agent_task
+
+Trae CN answers `4011 access_rejected [U002]` on `/api/agent/v5/generate`
+while its own client keeps working: client 3.4.46 posts to
+`/api/agent/v3/create_agent_task` with a flat 41-field body instead of v5's
+nested one. Setting `MAGPIE_TRAE_AGENT=1` makes this plugin ask that endpoint.
+
+Off by default. `V5_PATH` still points at `v5/generate` and no agent body is
+built unless the variable is set, so an existing deployment is unchanged.
+
+### What it does
+
+- Sends the caller's system prompt, its earlier turns, its tool calls and their
+  results in one prompt: the endpoint has no field for a transcript and keeps
+  history server-side by `conversation_id`. The transcript is the same one the
+  v5 path builds (`readV5`/`wholeOf`), flattened.
+- Leaves `available_tool_list` at the recorded client's 109 names. What that
+  field accepts is a **length**, not a tool set: measured on trae-cn with one
+  variable changed at a time, any list of **ten or more** names answers 200
+  (ten invented names included), and any list of **nine or fewer** answers
+  `4011 access_rejected [U002]` before the model is reached. So the field
+  cannot carry a caller's tools, and narrowing it — the earlier version did
+  when the caller declared any — is a 4011 waiting to happen.
+- **Puts the caller's tools in the prompt instead**, in a `[Tools of this
+  session]` block of names and one-line descriptions (capped at 2.4 KB), since
+  the body has no field this side may use for them. That block is how an agent
+  behind magpie keeps its instructions: without it the model is handed a tool
+  table it does not own and answers that everything is unavailable.
+- **The server decides which names a tool call may use.** `Bash` is not in
+  Trae's 109 at all, so a client that says `Bash` gets a model that answers
+  with `Shell` — measured, verbatim: *"I don't have a Bash tool — the
+  equivalent here is the Shell tool"*. Narrowing the list does not change that
+  (`Shell` removed from it, the model still calls `Shell`).
+- Runs the task's tool loop. `Read` (text and images), `ReadMediaFile` and
+  `Glob` are answered here, because only here are the attachment paths and the
+  upload known. `Read` answers `{lineNo}\t{line}` per line; an image is uploaded
+  first and returned in `images[]`.
+- **The turn is handed on as it streams, reasoning included.** The round is read
+  frame by frame and each frame is passed on the moment it closes; reading the
+  round whole first made a slow turn silent until it was over. What this endpoint
+  actually streams, measured on one turn:
+
+  | frame | count | first at | last at |
+  |---|---|---|---|
+  | `thought` (a `reasoning_content` delta) | 546–1,372 | 1,236 ms | 8,695 ms |
+  | `history` carrying the answer | 1 | 8,705 ms | 8,705 ms |
+  | `agent_status`, `context_usage`, `timing_cost`, … | 1–2 each | — | — |
+
+  So the reasoning is forwarded as `output.reasoning_content` — the field the v5
+  path already uses — and the answer itself cannot be streamed by anyone: this
+  endpoint sends it in **one** `history` frame at the end (measured: exactly one
+  answer frame a turn, against hundreds of `thought` frames). Time to the first
+  thing the caller sees went from 6,433 ms (the whole turn) to **1,732 ms**, with
+  811 pieces of reasoning in between.
+- **Hands every other declared tool back to the caller.** The turn ends with an
+  OpenAI-style `tool_calls` finish, the client runs the call, and its result
+  arrives as the next request's tool message. Behind magpie that is what lets a
+  coding agent run `Shell` or `Edit`: the call is Trae's, the execution is the
+  caller's. A round that mixes the two is handed back whole, since the caller
+  has its own `Read` and `Glob`.
+- **Hands the call back under the caller's own name**, not the model's. The
+  alias table is one entry because there is one measured disagreement: Trae
+  says `Shell`, Claude Code and Codex say `Bash`. A client whose `Bash` the
+  model called `Shell` receives `tool_calls[].function.name: "Bash"` — a client
+  cannot run a tool it never declared. Same-name calls need no entry, and a
+  name that matches nothing falls through to the failure that lists the
+  caller's real names.
+- A tool nobody declared is answered `failed`, with a `toolcall_resp` naming
+  what works and what the client did declare, so the model stops probing.
+- Accepts attachments as OpenAI `image_url` / Anthropic `image` parts and as
+  OpenAI `file` parts (`file_data` as a data: URL or bare base64), and treats
+  them by what they are: **a picture goes up as an id, a text file goes into the
+  prompt, and only what has to be `Read` to be seen at all is written** — once,
+  into this conversation's folder.
+- **A text attachment is never written down.** Its bytes came in the request
+  body as a string, so they ride in the prompt between markers that say where
+  they came from — `[The caller attached "brief.md". Its text is below -- it is
+  not a file on this machine …]` … `[End of "brief.md"]`. Writing it to a folder
+  first and telling the model to `Read` it back out is a round trip through the
+  disk to reach bytes already in hand, and one file per turn that nothing
+  empties. Measured: two turns, two conversations, both answered with the code
+  the file holds (`KESTREL-4417`, `OSPREY-8080`), the attachments folder **empty
+  after both**, prompt 11,975 tokens against 12,035 for the same turn written to
+  the disk. The marker names the file *and* says it is not on this machine,
+  because with a bare name the model announced a Windows path of its own and
+  went looking for it. A file past `MAGPIE_TRAE_AGENT_INLINE_CHARS` (64,000
+  characters) is cut where the turn stops carrying it, and the prompt says so.
+- **A picture is uploaded, never written to the disk.** The plugin puts it in
+  Trae's store first, as the same account (`v5Images` → agentv3's `uploadImage`:
+  `get_resource_upload_url` → `PUT` → `commit_resource_upload_result`), and the
+  body then names its id beside the text, in both shapes the task carries a turn
+  (`user_input.messages[]` as `{type:"image", image_id}`, and the `query[]`
+  inside it), exactly as `v3Body` in `agentv3.mjs` sends one. The prompt still
+  says `[Image #N]` where the picture stood, so the model knows which sentence
+  it belongs to. Measured on the live endpoint: **200, "Red" for a red 8×8
+  picture, zero tool calls**, and the attachments folder stayed empty across
+  three turns — the model sees it as it reads the turn, with nothing to `Read`
+  back and nothing left behind to clean up. The store's id is kept an hour per
+  account and keyed by content (`uploaded` in `agentv3.mjs`), so the same
+  picture sent again is the same id and one upload.
+- A picture with no id - its upload failed, over the 30-second wait, or it came
+  as a link that nothing here fetches - is never sent as a broken file: `readV5`
+  drops the images from that turn and says `[an image, which this model can't
+  see]` at the place it stood. Decoding a URL's text as base64, which an earlier
+  build of this path did, writes a file the model then describes around, more
+  confidently than it should.
+- **A long chat is cut here, because this endpoint refuses it rather than
+  shortening it.** The turn is one flattened message, so its length is the whole
+  request. Measured on `trae-cn`, `glm-5.3-flash`, one variable at a time:
+
+  | prompt chars | body | answer |
+  |---|---|---|
+  | 190,008 | 0.98 MB | 200 |
+  | 316,728 | 1.63 MB | 200 |
+  | 393,308 | 2.03 MB | 200 — 404,557 prompt tokens |
+  | 411,768 | 2.12 MB | 200 |
+  | 522,648 | 2.69 MB | 403 `{"code":4011,"message":"access_rejected [U002]"}` in 298 ms |
+  | 637,377 | 3.26 MB | 403, same, in 331 ms |
+
+  404,557 prompt tokens answered, so the wall is **not** the model's window and
+  `mode_type 2` does not move it (400 turns with Max is the same 4011 in
+  343 ms); it is the size of the request, refused before the model is reached.
+  Two guards, in that order: `fitV5` to the token budget (v5's own
+  `INPUT_TOKENS`, or `AGENT_MAX_TOKENS` with Max), then a byte ceiling on the
+  fitted prompt, because one prompt byte is about five of the body — the text
+  stands in `messages[]`, `query[]`, `render_context.variables.input` and
+  `.raw_input`, and the body is sealed and base64'd. The second pass rescales
+  the budget from what the text costs and fits again until it is under. Both cut
+  the same way: oldest turns first, the first kept beside the newest while it
+  fits, an over-long single message keeps its tail, and a dropped turn takes its
+  `[Image #N]` (and so its id) with it. The 400-turn transcript above is
+  **200 with `CODE-ZULU` read back from its newest turn** where it was 4011
+  before the guard: 353,874 bytes of prompt, 1.81 MB of body, 90,840 tokens.
+
+### Limits
+
+- **No PDF, audio or video.** They need a parser or ffmpeg, which would mean
+  running commands on the host. Nothing on this path does.
+- **`Read` and `Glob` are confined to this conversation's folder.** Both sides
+  are resolved with `realpath` and compared with `path.relative`, so `..`, a
+  symlink out of the folder and a Windows-shaped path walked out of it are all
+  refused, and only a regular file is read. `Glob` lists nothing that resolves
+  outside. The root is `<attachments>/<conversation>`, not `<attachments>`: that
+  one folder is shared with the user's own Trae app and with every other
+  conversation answered here, and neither is this turn's to open. The
+  conversation name comes from the client and becomes a folder name, so it is
+  reduced to one plain path segment first — `../../../escaped` is written as
+  `escaped`, inside the folder, not above it.
+- **History is this module's, not the caller's.** A turn's `history` events
+  carry the `history_id`s the model needs to remember; they are kept in
+  `v5Sessions` under `uid|conversation_id` and replayed in `history_id_list`
+  with `request_seq` advanced. The list a turn saves starts from the ids that
+  turn went **out** with and adds what its stream wrote — a stream reports only
+  its own entries, so saving just those dropped the earlier turns and the third
+  turn of a plain conversation lost its memory (`seq` 1, 2, 3 with 0, 8, 10
+  ids after the fix; 0, 8, 2 before it). An entry that carries
+  `replaces_history_ids` (a compaction) drops the ids it replaces, as the v5
+  path does.
+- **Two turns of one conversation at once do not share a session.** The second
+  one to arrive is answered as a conversation of its own (a fresh
+  `conversation_id`, `request_seq` 1, no ids read and none written), rather than
+  queued behind the first, because the body of a request is sealed before its
+  stream starts and cannot be rebuilt. Measured with two turns in flight on one
+  conversation: before, the two answered `""` and `bravo` and the turn after
+  them answered *"No code was asked to be remembered"*; after, `alpha` and
+  `bravo`, and the memory the first turn had left was still there. With no conversation id, every request is a new
+  conversation — measured, and that costs continuity rather than memory: a
+  second turn that sends the whole transcript answers correctly at `seq` 1.
+  Replaying the ids is what keeps a compaction from losing detail, since the
+  server still holds what the summary dropped.
+- `permission_profile_id` stays `auto_approval`: without it a tool call waits
+  for a confirmation nobody is there to give and the loop stalls.
+- **The template describes this endpoint, not the machine it was recorded on.**
+  The plugin, skill, MCP and session-initial lists are empty, and six
+  `render_context` variables that only described the recording host are gone
+  (`sandbox_filesystem_config`, both memory folders, the three workspace
+  paths). Removing them answered 200 and saved 1,353 prompt tokens; what still
+  says `C:\Users\user` is the placeholder home the wire shape needs, because a
+  host that is not Windows still has to send Windows paths.
+
+### Variables
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAGPIE_TRAE_AGENT` | unset | `1` asks `create_agent_task` instead of `v5/generate` |
+| `MAGPIE_TRAE_ATTACHMENTS` | `~/.trae-cn/attachments` | the root `Read` and `Glob` may reach, one folder per conversation. A picture is not written here (it goes to Trae's store as an id) and neither is a text file (it goes into the prompt); what lands is what has to be `Read` to be seen |
+| `MAGPIE_TRAE_FILE_BYTES` | 4 MB | cap on one attachment of any kind |
+| `MAGPIE_TRAE_AGENT_INLINE_CHARS` | 64,000 | how much of a text attachment rides in the prompt; the rest is cut, and the prompt says it was |
+| `MAGPIE_TRAE_AGENT_INPUT_TOKENS` | unset | the agent path's own prompt budget in estimated tokens; unset, it is v5's `MAGPIE_TRAE_V5_INPUT_TOKENS`, or 520,000 with Max |
+| `MAGPIE_TRAE_AGENT_MAX_BYTES` | 120,000 | byte ceiling on the fitted prompt: the task refuses a large request with the same 4011 v5 does, at about a third of the size (the wall below) |
+| `MAGPIE_TRAE_ROUNDS` | 8 | tool rounds in one turn. Used up with the model still asking for tools, the turn ends with an `error` event saying so, not with an empty `stop` |
+| `MAGPIE_TRAE_OS` | unset | answers as a Windows client: pins the check-in's OS name (e.g. `Windows 11 Home China`) and reads the Windows client's storage paths. For an account whose device data is a Windows client's on a host that is not one; unset uses the host's own |
+
+On a non-Windows host the paths in the body are Windows-shaped and mapped back
+when a `Read` arrives.
+
+### The task's own size wall
+
+`create_agent_task` refuses a large request with the same `4011 access_rejected
+[U002]` v5 does, at about a third of the size. One account, one conversation, a
+plain "Reply with OK" prompt of n characters, no tools:
+
+```
+  30,000 chars   200  1.5 s        130,237 chars   200  2.0 s
+ 138,237 chars   403  4011  2.4 s  200,000 chars   403  4011
+```
+
+A real client's turn — a 130 KB file in its newest message plus its system
+words, about 222 K characters — sits on the wrong side of that line and is
+refused before the model is reached. This is what a long chat running into
+4011 while a short one answers looks like: the same plugin, the same account,
+57 characters against 222 K.
+
+So the prompt is fitted twice, tokens and then bytes (`MAGPIE_TRAE_AGENT_MAX_BYTES`,
+120,000): oldest turns go first, as `fitV5` does. Measured with the ceiling in
+place, the turn that was refused at 231,828 characters answers 200 in 2.0 s
+with 100 tools declared. What that buys is room, and what it costs is the
+oldest turns of a long chat — the trade this endpoint forces.
+
+### The task as a model-only proxy
+
+This path answers the model's words and nothing else: no call is handed back to
+the caller. vailable_tool_list is filled with ten names that are useless for
+a shell or file task, because the server accepts that list down to ten and
+refuses fewer, and ten leaves the model nothing worth reaching for. A caller
+that wants its own tools instead passes 	oolList (ten names or more) and gets
+the handoff behaviour, or an empty array to keep the recorded 109.
+
+Picture reading still works without a caller tool: the body names the image and
+the task's own Read fetches it. A text attachment cannot arrive at all - its
+bytes are gone before any plugin sees the request
+(magpie-community/plugins#3133) - and the model says so in one round.
+
+	ool_choice: none is accepted by the body and changes nothing on this
+endpoint; the model kept calling Shell, 
+un_mcp and TodoWrite with it set.
+The tool list is what actually narrows.
